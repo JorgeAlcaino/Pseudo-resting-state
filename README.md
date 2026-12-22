@@ -78,12 +78,6 @@ docs/                          guía de implementación
 - Comprueba el orden de cortes que imprime el pipeline: prioriza `InstanceNumber` de los DICOM sobre `SliceTiming`.
 - `reparar_sbc_conn_pacientes` recibe los casos particulares en `opts` (ver `help reparar_sbc_conn_pacientes`).
 
-## Pendiente
-
-- Falta el código que genera las métricas por semilla y la prueba t grupal.
-- Falta incluir `diagnostico_pacientes_anomalos.py`.
-- Los resultados de ICC por red obtenidos con la versión anterior del script deben recalcularse.
-
 ## Datos
 
 Este repositorio **no incluye datos de pacientes**: ni imágenes, ni proyectos CONN, ni resultados individuales.
