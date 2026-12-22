@@ -1,0 +1,27 @@
+# Datos, resultados y material de terceros
+01_documentacion/
+02_bibliografia/
+03_datos_pacientes/
+04_proyectos_conn/
+05_resultados/
+06_reparacion_conn/
+Paciente*/
+
+# Imagenes medicas y derivados
+*.dcm
+*.nii
+*.nii.gz
+*.mat
+*.matc
+*.json
+*.csv
+*.log
+rp_*.txt
+art_screenshot.jpg
+
+# Temporales
+*.asv
+__pycache__/
+*.aux
+*.out
+*.toc

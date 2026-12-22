@@ -1,0 +1,448 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype}
+\IfFileExists{spanish.ldf}{\usepackage[spanish,es-tabla,es-noshorthands]{babel}}%
+  {\usepackage{babel}\babelprovide[import,main]{spanish}}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,tabularx,longtable,array,enumitem,xcolor,listings,tikz,hyperref}
+\usepackage[most]{tcolorbox}
+\usetikzlibrary{positioning,arrows.meta}
+\definecolor{azul}{RGB}{25,70,120}
+\hypersetup{colorlinks=true,linkcolor=azul,urlcolor=azul,
+  pdftitle={Guía de implementación: rs-fMRI vs pseudo-reposo}}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,rulecolor=\color{black!30},
+  backgroundcolor=\color{black!3},columns=fullflexible,keepspaces=true,showstringspaces=false}
+\newtcolorbox{aviso}[1]{colback=orange!6,colframe=orange!70!black,title={#1},breakable}
+\newtcolorbox{control}{colback=azul!5,colframe=azul,title={Punto de control},breakable}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{3em}
+\newcommand{\f}[1]{\path{#1}}
+
+\title{\textbf{Guía de implementación}\\[4pt]\large Conectividad funcional en reposo (rs-fMRI) frente a\\
+pseudo-reposo derivado de una tarea motora en pacientes con glioma}
+\author{SPM25 + CONN25.b (MATLAB) y Python 3}
+\date{Diciembre de 2026}
+
+\begin{document}
+\maketitle
+\setcounter{tocdepth}{1}
+\tableofcontents
+\newpage
+
+\section{Objetivo y alcance}
+Esta guía explica cómo replicar una comparación \emph{intra-sujeto} entre dos mapas de conectividad funcional (FC):
+\begin{itemize}
+  \item \textbf{rs-fMRI}: serie adquirida en reposo.
+  \item \textbf{Pseudo-reposo (pseudo-rs)}: residuales \f{Res_*.nii} que quedan al remover, mediante un GLM, la respuesta evocada por una tarea motora de mano.
+\end{itemize}
+El resultado esperado es un conjunto de métricas de concordancia por semilla y por red. El flujo \textbf{no demuestra equivalencia} entre ambos métodos y \textbf{no es una herramienta clínica}.
+
+No se distribuyen datos de pacientes. Para replicar el trabajo se necesitan datos propios, obtenidos con la aprobación ética correspondiente.
+
+\begin{aviso}{Antes de empezar: límites de reproducibilidad}
+\begin{itemize}
+  \item Ninguno de los 11 scripts de MATLAB incluidos genera los resultados por semilla (\f{pares_Source*.csv}, Pearson, Dice con umbral 0, ICC por semilla y prueba $t$ grupal). La sección~\ref{sec:semilla} describe el cálculo.
+  \item El diagnóstico en Python (\f{diagnostico_pacientes_anomalos.py}) no está incluido en esta versión.
+  \item El ICC por red debe recalcularse (sección~\ref{sec:icc}).
+  \item Las decisiones que pueden cambiar los resultados se enumeran en la sección~\ref{sec:decisiones}.
+\end{itemize}
+\end{aviso}
+
+\section{Requisitos}\label{sec:req}
+\noindent\begin{tabularx}{\linewidth}{@{}lL@{}}
+\toprule
+\textbf{Componente} & \textbf{Uso y verificación}\\
+\midrule
+MATLAB & Ejecuta los scripts \f{.m}.\\
+SPM25 & Preprocesamiento y GLM. Comprobar con \lstinline|spm('Ver')|.\\
+CONN25.b & Denoising y análisis por semillas. Comprobar con \lstinline|conn('ver')|.\\
+Python 3 & \f{nibabel}, \f{numpy}, \f{scipy}; solo para el diagnóstico de anomalías.\\
+\bottomrule
+\end{tabularx}
+
+\begin{lstlisting}
+% MATLAB (ajustar rutas)
+addpath('ruta/a/spm25');
+addpath('ruta/a/conn');
+addpath(genpath('ruta/al/repositorio/00_scripts'));
+spm('Ver'), conn('ver')
+
+# Terminal
+pip install -r requirements.txt
+\end{lstlisting}
+
+\textbf{Rutas:} la plantilla MNI se toma de la instalación de SPM y los scripts localizan \f{03_datos_pacientes} y \f{05_resultados} a partir de su propia ubicación. Por eso hay que conservar la estructura \f{00_scripts/<subcarpeta>/}.
+
+\section{Organización de los datos}
+El pipeline solo reconoce archivos NIfTI crudos cuyo nombre empieza por \f{s} (como los de \emph{DICOM Import}); en series funcionales ignora los que empiezan por \f{sw}. Debe haber una sola carpeta anatómica y una sola de tarea.
+
+Cada paciente tiene una carpeta \f{Paciente_<id>}. Usar siempre el guion bajo: el pipeline también acepta un espacio, pero los scripts de redes esperan preferentemente \f{Paciente_*}.
+\begin{lstlisting}
+<raiz_de_trabajo>/
+  00_scripts/
+  03_datos_pacientes/
+    Paciente_<id>/
+      ANAT/            (un unico T1 3D)
+      MOTOR MANO/      (DICOM o NIfTI de la tarea)
+      RESTING-STATE/   (DICOM o NIfTI de reposo)
+  05_resultados/
+  06_reparacion_conn/
+\end{lstlisting}
+El pipeline crea dentro de cada paciente:
+\begin{lstlisting}
+SPM25_task_based_AR1/
+  funcional/  anatomica/
+  GLM_1stLevel_AR1/       (SPM.mat, mask.nii, Res_*.nii, spmT_0001.nii)
+  resting/CONN_project/   (resting_state.mat, task_residuals.mat)
+  configuracion_pipeline.mat
+  pipeline_resume.mat
+\end{lstlisting}
+
+\section{Visión general del flujo}
+\begin{center}
+\begin{tikzpicture}[node distance=5mm and 14mm,
+  b/.style={draw=azul,fill=azul!5,rounded corners,align=center,text width=5.4cm,minimum height=8mm,font=\small},
+  a/.style={-{Stealth},thick,azul}]
+\node[b] (t) {DICOM/NIfTI de tarea\\descartar 3 volúmenes};
+\node[b,below=of t] (p) {Slice timing, realineado,\\corregistro, segmentación};
+\node[b,below=of p] (n) {Normalización MNI\\y suavizado 6 mm};
+\node[b,below=of n] (g) {GLM de primer nivel AR(1)};
+\node[b,below=of g] (r) {\texttt{Res\_*.nii} (NaN a 0)\\CONN: \texttt{task\_residuals}};
+\node[b,right=of t] (rs) {DICOM/NIfTI de reposo\\descartar 3 volúmenes};
+\node[b,below=of rs] (rp) {CONN: \texttt{default\_mni}\\(\texttt{resting\_state})};
+\node[b,below=of r,xshift=34mm] (c) {Denoising, mapas por semilla\\y análisis de concordancia};
+\draw[a] (t)--(p); \draw[a] (p)--(n); \draw[a] (n)--(g); \draw[a] (g)--(r);
+\draw[a] (rs)--(rp);
+\draw[a] (r.south) |- (c.west);
+\draw[a] (rp.south) |- (c.east);
+\end{tikzpicture}
+\end{center}
+
+\section{Paso 0: inspeccionar los metadatos}
+No asumir parámetros comunes a toda la cohorte. Para \textbf{cada serie y cada paciente}, registrar TR, número de cortes, orden de adquisición (\f{SliceTiming}) y número de volúmenes.
+\begin{lstlisting}
+info = dicominfo('IM-0001-0001.dcm');
+info.RepetitionTime/1000      % TR en segundos
+V = spm_vol('volumen.nii');
+V(1).dim                      % el tercer valor es el numero de cortes
+\end{lstlisting}
+El tiempo de adquisición es $TA = TR - TR/n_{\text{cortes}}$. Con TR = 3 s y 29 cortes, $TA \approx 2{,}897$ s.
+
+En la cohorte original hubo excepciones al protocolo de 29 cortes y TR = 3 s en la tarea (un caso con 30 cortes y otro con TR = 4 s).
+
+El pipeline elige el orden de cortes con esta prioridad: \f{cfg.manualSliceOrder}; si no, \f{InstanceNumber} y posición de los DICOM; y solo si eso falla, \f{SliceTiming} del JSON. \textbf{Comparar el orden impreso en consola con \texttt{SliceTiming}} y, si difieren, fijarlo manualmente.
+
+\section{Ejecución del pipeline automatizado}
+Editar el bloque \f{cfg} al inicio de \f{00_scripts/01_preprocesamiento/pipeline_spm25_task_based.m}. El script no recibe argumentos.
+\begin{lstlisting}
+cfg.patientDir        = '';   % vacio: abre uigetdir
+cfg.spmDir            = '';   % si SPM25 no esta en el path
+cfg.TR                = [];   % se infiere de JSON/DICOM
+cfg.manualSliceOrder  = [];   % solo si falla la deteccion
+cfg.nDummy            = 3;
+cfg.onsetsOriginal    = [30 90 150 210 270];  % segundos
+cfg.blockDuration     = 30;
+cfg.restingInputDir   = '';   % deteccion automatica
+cfg.restTR            = [];
+cfg.restManualSliceOrder = [];
+cfg.nDummyRest        = 3;
+cfg.runRestingConn    = true;
+cfg.runResidualConn   = true;
+cfg.residualScrubbing = true;
+cfg.overwriteTaskSpm  = true;
+cfg.overwriteRestConn = true;
+cfg.overwriteResidualConn = true;
+cfg.overwriteOutput   = true; % BORRA y reinicia la salida
+\end{lstlisting}
+Luego ejecutar:
+\begin{lstlisting}
+run('pipeline_spm25_task_based.m')
+\end{lstlisting}
+
+\begin{aviso}{Sobrescritura y reanudación}
+\begin{itemize}
+  \item Con \f{cfg.overwriteOutput = true} se elimina el directorio de salida. Para reanudar, ponerlo en \f{false} y revisar las demás opciones \f{overwrite*}.
+  \item Si se rehace el GLM pero se reutiliza el proyecto CONN de residuales, este puede quedar desactualizado.
+  \item Si cambia la entrada o la configuración, la caché de series obliga a activar la sobrescritura.
+\end{itemize}
+\end{aviso}
+
+\section{Preprocesamiento en SPM25}
+Estos son los parámetros del pipeline; sirven también para replicarlo desde la interfaz gráfica.
+
+\begin{enumerate}
+\item \textbf{Conversión y dummies.} \emph{DICOM Import} a NIfTI, con exportación de metadatos. Descartar de inmediato los 3 primeros volúmenes (en el caso de referencia, de 100 quedan 97).
+\item \textbf{Slice timing} sobre los volúmenes crudos: \f{nslices} y TR del paciente, $TA$ según la fórmula, orden detectado, \f{refslice = 1}, prefijo \f{a}.
+\item \textbf{Realign: Estimate \& Reslice (Mean Image Only).} Calidad 0,95; separación 1,5; FWHM 1; registro a la media; interpolación de estimación 2 y de remuestreo 4. Genera la imagen media y \f{rp_*.txt}.
+\item \textbf{Coregister: Estimate} (sin reslice). \emph{Fixed}: imagen funcional media. \emph{Moved}: T1. \emph{Other images}: vacío. Función de coste NMI, separación \f{[4 2]}.
+\item \textbf{Segment} del T1 con \f{tpm/TPM.nii}: regularización de sesgo 0,001, FWHM 60 mm; guardar imagen corregida, tejidos 1--3 (nativos y normalizados) y campo de deformación directo (\f{y_*.nii}).
+\item \textbf{Normalise: Write.} Funcionales: caja \f{[-78 -112 -70; 78 76 85]}, vóxel $2\times2\times2$ mm. T1: vóxel $1\times1\times1$ mm. Interpolación de grado 4.
+\item \textbf{Smooth:} FWHM \f{[6 6 6]} mm, prefijo \f{s}.
+\end{enumerate}
+\begin{control}
+Con \emph{Check Reg}, superponer un funcional normalizado y suavizado (\f{swa*.nii}) y el T1 normalizado (\f{wm*.nii}) sobre una plantilla MNI (\f{avg152T1.nii}). Revisar con especial cuidado el tejido perilesional y comprobar que \f{rp_*.txt} tenga tantas filas como volúmenes.
+\end{control}
+
+\section{GLM de primer nivel y pseudo-reposo}
+\noindent\begin{tabularx}{\linewidth}{@{}lL@{}}
+\toprule
+\textbf{Parámetro} & \textbf{Valor}\\
+\midrule
+Unidades / TR & segundos / TR del paciente\\
+\f{fmri_t}, \f{fmri_t0} & 16, 8\\
+Condición & \f{Tarea_motor_mano}, duración 30 s\\
+Onsets & originales menos $n_{\text{dummy}}\cdot TR$\\
+Base & HRF canónica con derivadas temporal y de dispersión \f{[1 1]}\\
+Filtro paso alto & 128 s\\
+Umbral de máscara & 0,8\\
+Correlaciones seriales & AR(1)\\
+Normalización global & ninguna\\
+Regresores múltiples & ninguno en el pipeline (ver sección~\ref{sec:decisiones})\\
+\bottomrule
+\end{tabularx}
+
+\medskip
+Con TR = 3 s los onsets son \f{[21 81 141 201 261]} s.
+
+\begin{enumerate}
+\item Especificar el modelo con los archivos \f{swa*.nii}.
+\item Estimar (método clásico) con \textbf{Write residuals = Yes}.
+\item Definir el contraste $t$ \f{Activacion_Mano} $=[1\;0\;0]$.
+\item Reemplazar los NaN de todos los residuales por 0 antes de importarlos a CONN:
+\end{enumerate}
+\begin{lstlisting}
+files = spm_select('FPList', glmDir, '^Res_.*\.nii$');
+for i = 1:size(files,1)
+    V = spm_vol(strtrim(files(i,:)));
+    Y = spm_read_vols(V);
+    Y(isnan(Y)) = 0;
+    spm_write_vol(V, Y);   % sobrescribe: trabajar sobre una copia
+end
+\end{lstlisting}
+El fragmento anterior es ilustrativo; el pipeline ya hace esta limpieza en la etapa \f{residual_nan_cleanup}.
+\begin{control}
+En \emph{Results}, con FWE $<0{,}05$, debe verse activación en la corteza motora primaria contralateral a la mano. Si no aparece, revisar onsets, dummies y movimiento antes de continuar.
+\end{control}
+
+\section{Los dos proyectos CONN}
+\subsection{Rama A: reposo real (\texttt{resting\_state.mat})}
+\begin{itemize}
+  \item Funcionales sin los 3 primeros volúmenes y T1 original; condición \f{rest} (onset 0, duración \f{inf}).
+  \item Preprocesamiento \f{default_mni}, con el orden de cortes del paciente, FWHM 6 mm y \f{art_thresholds = [5 0.9 1 1 1]}.
+  \item Denoising: filtro \f{[0.008 0.09]} Hz, \f{regbp = 2}, covariables por defecto de CONN (\f{confounds.names = \{\}}).
+\end{itemize}
+
+\subsection{Rama B: pseudo-reposo (\texttt{task\_residuals.mat})}
+\begin{itemize}
+  \item Funcionales: \f{Res_*.nii} limpios (ya en MNI). Estructural: \f{wm*.nii}. Tejidos: \f{wc1}, \f{wc2}, \f{wc3}.
+  \item Covariable \f{realignment} desde \f{rp_*.txt}; condición \f{rest}.
+  \item \textbf{No} repetir realineado, slice timing, normalización ni suavizado. Si hay scrubbing, ejecutar solo \f{functional_art}.
+\end{itemize}
+\begin{lstlisting}
+batch.Denoising.filter     = [0.008 0.09];
+batch.Denoising.regbp      = 2;
+batch.Denoising.detrending = 1;
+batch.Denoising.despiking  = 0;
+\end{lstlisting}
+\noindent\begin{tabularx}{\linewidth}{@{}Lccccc@{}}
+\toprule
+\textbf{Confound} & \textbf{dim.} & \textbf{deriv.} & \textbf{power} & \textbf{filter} & \textbf{fixed}\\
+\midrule
+White Matter & 5 & 0 & 1 & 0 & 0\\
+CSF & 5 & 0 & 1 & 0 & 0\\
+realignment & 6 & 1 & 1 & 0 & 0\\
+scrubbing & \f{inf} & 0 & 1 & 0 & 0\\
+Effect of rest & 1 & 1 & 1 & 0 & 0\\
+\bottomrule
+\end{tabularx}
+
+\subsection{Primer nivel}
+Análisis por semillas (\emph{seed-to-voxel}) con la fuente \f{networks}. La concordancia usa 32 semillas en 8 redes:
+
+\begin{center}
+\begin{tabular}{@{}lc@{\qquad}lc@{}}
+\toprule
+\textbf{Red} & \textbf{Semillas} & \textbf{Red} & \textbf{Semillas}\\
+\midrule
+DefaultMode & 4 & DorsalAttention & 4\\
+SensoriMotor & 3 & FrontoParietal & 4\\
+Visual & 4 & Language & 4\\
+Salience & 7 & Cerebellar & 2\\
+\bottomrule
+\end{tabular}
+\end{center}
+Los mapas se leen desde \f{results/firstlevel/SBC_*/}: la lista \f{_list_sources.txt} relaciona cada semilla \f{networks.<RED>.<semilla>} con su archivo \f{BETA_Subject001_Condition001_Source###.nii}.
+
+\section{Control de calidad}
+Antes de aceptar un sujeto, revisar:
+\begin{itemize}
+  \item Normalización y segmentación (máscaras de sustancia blanca y LCR).
+  \item Movimiento (\f{rp_*.txt}), volúmenes atípicos de ART y \f{art_screenshot.jpg}.
+  \item En CONN: distribuciones antes y después del denoising y métricas \emph{Data Validity}, \emph{Quality} y \emph{Sensitivity}.
+  \item Grados de libertad que quedan tras el scrubbing.
+  \item Que las rutas guardadas en el proyecto apunten al paciente correcto.
+\end{itemize}
+
+\section{Diagnóstico y reparación de proyectos}
+\subsection{Diagnóstico}
+\begin{lstlisting}
+python 00_scripts/02_comparacion_residuales/diagnostico_pacientes_anomalos.py --root <raiz> --patients <id1>,<id2> --out diagnostico.csv
+\end{lstlisting}
+El script usa los archivos \f{pares_Source*.csv}, por lo que se ejecuta \textbf{después} de generar los resultados por semilla. Señala, entre otros, mapas planos, residuales de baja amplitud, mapas casi idénticos entre semillas y rutas incorrectas. Indicar el control con las opciones del script; en el trabajo original fue un paciente fijo.
+
+\subsection{Reparación (solo si se detecta un problema)}
+\begin{lstlisting}
+opts = struct();
+opts.restingIds = {'002'};          % regenerar reposo (resto: residuales)
+opts.remapIds   = {'003','004'};    % proyecto de 003 que apunta a 004
+opts.oldRoots   = {'E:\datos\'};    % raices antiguas a reemplazar
+reparar_sbc_conn_pacientes({'001','002','003'}, sourceRoot, outRoot, ...
+                           'motion', 0.9, opts)
+\end{lstlisting}
+Los identificadores son ficticios. La función copia el proyecto, corrige rutas, marca volúmenes con desplazamiento (FD) $>0{,}9$ mm y repite denoising y primer nivel. \textbf{Trabaja siempre sobre una copia.} Revisar \f{reparacion_log.txt}.
+
+En la reparación, el denoising de reposo usa \f{power = [1 1 2 1 1]} y no fija \f{regbp}; el de residuales usa \f{[1 1 1 1 1]} y \f{regbp = 2}. Tampoco fija las fuentes del análisis, por lo que puede generar más que las redes.
+
+\begin{aviso}{Una ejecución sin errores no garantiza validez}
+Que existan todos los archivos BETA no basta. El control \f{corr(first,last)} del log compara la primera y la última fuente del análisis, que pueden pertenecer a atlas distintos: un valor cercano a 1 sugiere colapso, pero los demás valores no validan ni invalidan el resultado. Inspeccionar siempre los mapas.
+\end{aviso}
+
+\section{Análisis de concordancia}
+Hay tres niveles de análisis. \textbf{Sus valores no son intercambiables.}
+
+\subsection{Nivel semilla}\label{sec:semilla}
+Se usan los valores BETA de CONN sin z-scoring adicional, dentro de la máscara \f{mask.nii} del GLM remuestreada a la grilla de CONN.
+
+\noindent\begin{tabularx}{\linewidth}{@{}lL@{}}
+\toprule
+\textbf{Métrica} & \textbf{Regla}\\
+\midrule
+Pearson $r$, $R^2$ & Vóxeles finitos y distintos de 0 en ambos mapas. Sin valores $p$ por vóxel.\\
+Dice & $2|A\cap B|/(|A|+|B|)$, con $A$: rs $>0$ y $B$: residual $>0$. Ambos vacíos: NaN; uno vacío: 0.\\
+ICC(A,1) & Incluye ceros y negativos. Acuerdo absoluto.\\
+Diferencia & residual $-$ rs: media, mediana, DE, MAE y RMSE.\\
+\bottomrule
+\end{tabularx}
+\[
+ICC(A,1)=\frac{MS_R-MS_E}{MS_R+(k-1)\,MS_E+\frac{k}{n}\,(MS_C-MS_E)},\qquad k=2
+\]
+donde $n$ es el número de vóxeles. Para la inferencia grupal se calcula una diferencia media por paciente y red, se aplica una prueba $t$ (al menos 2 pacientes) y se corrige entre redes con Benjamini--Hochberg (FDR).
+
+\subsection{Nivel red (umbral 0,3)}
+\begin{lstlisting}
+ejecutar_analisis_redes_por_paciente({'<id1>','<id2>'}, raizPacientes)
+\end{lstlisting}
+Ejecuta en este orden:
+\begin{itemize}
+  \item Dice con $A$: rs $>0{,}3$ y $B$: pseudo-rs $>0{,}3$.
+  \item ICC(A,1), coeficiente de concordancia de Lin, Pearson, diferencia media y RMSE por red.
+  \item Matriz cruzada $8\times8$: $M(y,x)=\mathrm{corr}(\text{pseudoRS}_y,\text{RS}_x)$. La diagonal compara la misma red.
+\end{itemize}
+
+\subsection{Corrección en el ICC por red}\label{sec:icc}
+La versión anterior de \f{analisis_icc_redes_por_paciente.m} aplicaba \f{mask.nii} sin remuestrearla a la grilla de los mapas CONN. Por defecto CONN usa la grilla de la plantilla (2 mm), distinta de la caja de normalización del pipeline. En ese caso MATLAB no da error, pero evalúa un conjunto de vóxeles que no corresponde a la máscara. La versión del repositorio remuestrea la máscara. Hay que volver a calcular ICC, concordancia de Lin, Pearson, diferencia media y RMSE de \f{icc_por_red.csv}, y después la agregación. Comprobación:
+\begin{lstlisting}
+size(spm_read_vols(spm_vol('mask.nii')))
+size(spm_read_vols(spm_vol('BETA_Subject001_Condition001_Source001.nii')))
+\end{lstlisting}
+En las tablas por red la diferencia se calcula como rs $-$ pseudo-rs; en el nivel semilla, como residual $-$ rs.
+
+\subsection{Agregación y visualización}
+\begin{lstlisting}
+generar_promedio_resultados_pacientes        % seleccion interactiva
+overlay_mni_redes_por_paciente('<paciente>') % PNG; corte en el indice de voxel 43
+visualizador_mni_z('<paciente>')             % interfaz, no exporta
+\end{lstlisting}
+Incluir \textbf{una sola versión por paciente}: excluir las carpetas previas a una reparación (sufijo \f{(antes)}) y conservar las listas de incluidos y excluidos.
+
+\section{Resultados de referencia}
+Sirven para entender el orden de magnitud. No son un criterio de aprobación para otra cohorte.
+
+\subsection{Nivel semilla (20 pacientes)}
+De 640 comparaciones, 621 fueron válidas para Dice; las otras 19 no tenían vóxeles positivos en rs-fMRI.
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Métrica} & \textbf{Media} & \textbf{Mediana}\\
+\midrule
+Pearson $r$ & 0,114 & 0,083\\
+$R^2$ & 0,030 & 0,007\\
+ICC(A,1) & 0,095 & 0,062\\
+Dice ($>0$) & 0,498 & 0,524\\
+\bottomrule
+\end{tabular}
+\end{center}
+El Dice esperado por azar se estimó en $\approx 0{,}472$. Ninguna red mostró una diferencia media significativa tras la corrección FDR; esto \textbf{no prueba que los métodos sean equivalentes}.
+
+\subsection{Nivel red, umbral 0,3 (21 pacientes)}
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Red} & \textbf{Dice (media $\pm$ DE)} & \textbf{ICC (media $\pm$ DE)} & \textbf{Diagonal $r$}\\
+\midrule
+DefaultMode & $0{,}334\pm0{,}096$ & por recalcular & 0,302\\
+SensoriMotor & $0{,}239\pm0{,}089$ & por recalcular & 0,231\\
+Visual & $0{,}251\pm0{,}128$ & por recalcular & 0,239\\
+Salience & $0{,}154\pm0{,}111$ & por recalcular & 0,247\\
+DorsalAttention & $0{,}164\pm0{,}097$ & por recalcular & 0,220\\
+FrontoParietal & $0{,}217\pm0{,}140$ & por recalcular & 0,230\\
+Language & $0{,}130\pm0{,}076$ & por recalcular & 0,140\\
+Cerebellar & $0{,}083\pm0{,}107$ & por recalcular & 0,058\\
+\bottomrule
+\end{tabular}
+\end{center}
+La columna de ICC se ha dejado pendiente por lo explicado en la sección~\ref{sec:icc}.
+
+\textbf{Interpretación:} concordancia parcial y baja. El pseudo-reposo no sustituye al rs-fMRI en la cartografía preoperatoria individual.
+
+\section{Decisiones que hay que fijar y declarar}\label{sec:decisiones}
+\begin{enumerate}
+\item \textbf{Movimiento en el GLM.} El pipeline no incluye \f{rp_*.txt} como regresor; el procedimiento manual sí lo adjuntaba.
+\item \textbf{Modelo temporal.} El pipeline usa AR(1) y dos derivadas; los apuntes manuales anotaban FAST y HRF sin derivadas como punto de partida.
+\item \textbf{Residuales y preblanqueo.} Los \f{Res_*.nii} de SPM provienen del modelo filtrado y, según la implementación de \f{spm_spm}, también preblanqueado. Conviene verificarlo en la versión usada y evaluar su efecto sobre la FC.
+\item \textbf{Filtrado simultáneo.} Según la ayuda de \f{conn_batch}, \f{regbp = 2} es \emph{Simult} (1 es \emph{RegBP}). Describirlo así en los métodos.
+\item \textbf{Asimetría entre ramas.} Reposo usa \f{default_mni} de CONN; la tarea usa la cadena propia de SPM25.
+\item \textbf{Reprocesamiento selectivo.} Los proyectos reparados usan un scrubbing solo por movimiento, distinto del original. Declarar cuáles se repararon y con qué datos se calculó cada tabla.
+\item \textbf{Cohorte.} El nivel semilla usa 20 pacientes y el nivel red 21. Documentar criterios de inclusión y el origen de la diferencia.
+\item \textbf{Diseño con otro TR.} Si TR o el número de volúmenes difieren, comprobar que los bloques y onsets correspondan a la adquisición real.
+\end{enumerate}
+
+\section{Problemas frecuentes}
+\noindent\begin{tabularx}{\linewidth}{@{}LL@{}}
+\toprule
+\textbf{Síntoma} & \textbf{Qué hacer}\\
+\midrule
+Falla la conversión DICOM dentro de CONN (observado con MATLAB 2026b) & Convertir con SPM25 y cargar los NIfTI en CONN.\\
+Filas de \f{rp_*.txt} distintas del número de volúmenes & Descartar los dummies al inicio y rehacer desde ahí.\\
+CONN no encuentra archivos & Revisar las rutas guardadas en el proyecto.\\
+Semilla sin vóxeles positivos (frecuente en cerebelo) & Revisar mapa, signo, cobertura y normalización antes de interpretar Dice $=0$.\\
+Mapa plano o movimiento extremo & Diagnosticar; reparar en una copia o excluir con criterio declarado.\\
+CONN avisa que no hay segundo nivel con un sujeto & Es esperable en proyectos individuales.\\
+\bottomrule
+\end{tabularx}
+
+\section{Limitaciones}
+\begin{itemize}
+  \item Los vóxeles vecinos no son independientes: las métricas voxelwise son descriptivas.
+  \item La normalización estándar no aplica enmascaramiento de la lesión (\emph{cost function masking}).
+  \item El tumor puede alterar el acoplamiento neurovascular en ambas ramas.
+  \item Los residuales pueden conservar información de la tarea.
+  \item Los registros cortos limitan la fiabilidad de la conectividad.
+\end{itemize}
+
+\section{Lista de verificación}
+\begin{itemize}[label=$\square$]
+  \item Versiones de MATLAB, SPM25 y CONN registradas; rutas adaptadas.
+  \item TR, cortes, orden y volúmenes verificados por paciente.
+  \item Pipeline ejecutado y configuración guardada.
+  \item Normalización, movimiento, activación motora y denoising revisados.
+  \item Resultados por semilla generados y anomalías diagnosticadas.
+  \item Reparaciones documentadas.
+  \item Análisis por red y agregación sin duplicados.
+  \item Decisiones de la sección~\ref{sec:decisiones} declaradas.
+\end{itemize}
+
+\end{document}
